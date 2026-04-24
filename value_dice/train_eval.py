@@ -18,6 +18,7 @@
 from __future__ import absolute_import
 from __future__ import division
 from __future__ import print_function
+import csv
 import os
 import random
 import time
@@ -62,16 +63,19 @@ flags.DEFINE_integer('start_training_timesteps', int(1e3),
                      'Start training when replay buffer contains N timesteps.')
 flags.DEFINE_string('expert_dir', None, 'Directory to load expert demos.')
 flags.DEFINE_string('save_dir', None, 'Directory to save results to.')
+flags.DEFINE_string('dataset_type', None, 'Dataset type for D4RL format: medexp, medium, or medrep.')
 flags.DEFINE_boolean('learn_alpha', True,
                      'Whether to learn temperature for SAC.')
 flags.DEFINE_boolean('normalize_states', True,
                      'Normalize states using expert stats.')
 flags.DEFINE_integer('log_interval', int(1e3), 'Log every N timesteps.')
-flags.DEFINE_integer('eval_interval', int(1e3), 'Evaluate every N timesteps.')
+flags.DEFINE_integer('eval_interval', 500, 'Evaluate every N timesteps.')
 flags.DEFINE_enum('algo', 'value_dice', ['bc', 'dac', 'value_dice'],
                   'Algorithm to use to compute occupancy ration.')
 flags.DEFINE_integer('absorbing_per_episode', 10,
                      'A number of absorbing states per episode to add.')
+flags.DEFINE_integer('max_expert_steps', None,
+                     'If set, truncate expert data to this many transitions.')
 
 
 def _update_pbar_msg(pbar, total_timesteps):
@@ -141,7 +145,111 @@ def main(_):
   np.random.seed(FLAGS.seed)
   random.seed(FLAGS.seed)
 
-  filename = os.path.join(FLAGS.expert_dir, FLAGS.env_name + '.npz')
+  # Map environment names to data directory names
+  # Support both D4RL format (HalfCheetah-v2) and short names (cheetah, hopper, walker)
+  def get_data_env_name(env_name):
+    env_name_lower = env_name.lower()
+    # D4RL format mappings
+    if 'halfcheetah' in env_name_lower or 'cheetah' in env_name_lower:
+      return 'halfcheetah'
+    elif 'walker' in env_name_lower:
+      return 'walker2d'
+    elif 'hopper' in env_name_lower:
+      return 'hopper'
+    else:
+      return env_name_lower
+  
+  # Map short names to D4RL gym environment names
+  # Note: valuedice uses its own data loading, so we only need to create the base gym environment
+  # (e.g., Hopper-v2), not the d4rl dataset-specific environments
+  def get_gym_env_name(env_name, dataset_type=None):
+    env_name_lower = env_name.lower()
+    
+    # If already in gym format (contains -v2 or -v3), use as is
+    if '-v' in env_name_lower:
+      return env_name
+    
+    # Map short names to standard gym format (matching clare project usage)
+    if 'halfcheetah' in env_name_lower or 'cheetah' in env_name_lower:
+      return 'HalfCheetah-v2'
+    elif 'walker' in env_name_lower:
+      return 'Walker2d-v2'
+    elif 'hopper' in env_name_lower:
+      return 'Hopper-v2'
+    else:
+      return env_name
+  
+  # Determine data path
+  data_env_name = get_data_env_name(FLAGS.env_name)
+  
+  # Normalize paths to handle relative paths correctly
+  # Get the directory where train_eval.py is located (value_dice directory)
+  script_dir = os.path.dirname(os.path.abspath(__file__))
+  # Get the project root (valuedice directory)
+  project_root = os.path.dirname(script_dir)
+  
+  if FLAGS.expert_dir:
+    # If absolute path, use as is
+    if os.path.isabs(FLAGS.expert_dir):
+      expert_dir = FLAGS.expert_dir
+    else:
+      # Resolve relative path from project root
+      expert_dir_candidate = os.path.join(project_root, FLAGS.expert_dir)
+      expert_dir_candidate = os.path.normpath(expert_dir_candidate)
+      
+      # If the resolved path doesn't exist, try resolving from current working directory
+      if not os.path.exists(expert_dir_candidate):
+        # Try resolving from current working directory (for backward compatibility)
+        expert_dir_cwd = os.path.abspath(FLAGS.expert_dir)
+        if os.path.exists(expert_dir_cwd):
+          expert_dir = expert_dir_cwd
+          print(f"Warning: Using expert_dir resolved from current directory: {expert_dir}")
+        else:
+          # Try ./expert_data as fallback
+          fallback_dir = os.path.join(project_root, 'expert_data')
+          if os.path.exists(fallback_dir):
+            expert_dir = fallback_dir
+            print(f"Warning: {expert_dir_candidate} not found, using fallback: {expert_dir}")
+          else:
+            expert_dir = expert_dir_candidate
+      else:
+        expert_dir = expert_dir_candidate
+  else:
+    raise ValueError("expert_dir must be specified")
+  
+  print(f"Resolved expert_dir: {expert_dir}")
+  
+  if FLAGS.dataset_type:
+    # D4RL format: expert_data/{env_name}/{dataset_type}/
+    dataset_path = os.path.join(expert_dir, data_env_name, FLAGS.dataset_type)
+    # Check if dataset_type subdirectory exists
+    if os.path.exists(dataset_path) and os.path.exists(os.path.join(dataset_path, 'states.npy')):
+      filename = dataset_path
+      print(f"Using dataset path: {filename}")
+    else:
+      # Fallback: use direct environment directory if dataset_type subdirectory doesn't exist
+      potential_d4rl_path = os.path.join(expert_dir, data_env_name)
+      if os.path.exists(potential_d4rl_path) and os.path.exists(os.path.join(potential_d4rl_path, 'states.npy')):
+        print(f"Warning: dataset_type '{FLAGS.dataset_type}' subdirectory not found at {dataset_path}")
+        print(f"Using direct directory instead: {potential_d4rl_path}")
+        filename = potential_d4rl_path
+      else:
+        # Try to provide helpful error message
+        print(f"Error: Could not find data at:")
+        print(f"  - Dataset path: {dataset_path}")
+        print(f"  - Direct path: {potential_d4rl_path}")
+        raise ValueError(f"Could not find data. Checked:\n  - {dataset_path}\n  - {potential_d4rl_path}")
+  else:
+    # Try D4RL format first (direct directory with states.npy)
+    potential_d4rl_path = os.path.join(expert_dir, data_env_name)
+    if os.path.exists(potential_d4rl_path) and os.path.exists(os.path.join(potential_d4rl_path, 'states.npy')):
+      filename = potential_d4rl_path
+      print(f"Using D4RL format path: {filename}")
+    else:
+      # Original format: expert_dir/{env_name}.npz
+      filename = os.path.join(expert_dir, FLAGS.env_name + '.npz')
+      print(f"Using pillbox format path: {filename}")
+  
   (expert_states, expert_actions, expert_next_states,
    expert_dones) = data_utils.load_expert_data(filename, FLAGS.num_trajectories)
 
@@ -151,7 +259,14 @@ def main(_):
                                                      expert_next_states,
                                                      expert_dones,
                                                      FLAGS.num_trajectories)
-  print('# of demonstraions: {}'.format(expert_states.shape[0]))
+  print('# of demonstrations: {}'.format(expert_states.shape[0]))
+
+  if FLAGS.max_expert_steps and expert_states.shape[0] > FLAGS.max_expert_steps:
+    expert_states = expert_states[:FLAGS.max_expert_steps]
+    expert_actions = expert_actions[:FLAGS.max_expert_steps]
+    expert_next_states = expert_next_states[:FLAGS.max_expert_steps]
+    expert_dones = expert_dones[:FLAGS.max_expert_steps]
+    print('Truncated to {} expert steps'.format(FLAGS.max_expert_steps))
 
   if FLAGS.normalize_states:
     shift = -np.mean(expert_states, 0)
@@ -162,9 +277,21 @@ def main(_):
     shift = None
     scale = None
 
-  env = wrappers.create_il_env(FLAGS.env_name, FLAGS.seed, shift, scale)
+  # Import d4rl to register D4RL environments (if available)
+  # Note: valuedice uses its own data loading, so d4rl is only needed for environment registration
+  try:
+    import d4rl
+  except ImportError:
+    print("Warning: d4rl not installed. Some environments may not be available.")
+  
+  # Get gym environment name (convert short names to standard gym format)
+  # We use base environments (Hopper-v2, Walker2d-v2, HalfCheetah-v2) since we load data separately
+  gym_env_name = get_gym_env_name(FLAGS.env_name, FLAGS.dataset_type)
+  print(f"Using gym environment: {gym_env_name} (from input: {FLAGS.env_name}, dataset_type: {FLAGS.dataset_type})")
+  
+  env = wrappers.create_il_env(gym_env_name, FLAGS.seed, shift, scale)
 
-  eval_env = wrappers.create_il_env(FLAGS.env_name, FLAGS.seed + 1, shift,
+  eval_env = wrappers.create_il_env(gym_env_name, FLAGS.seed + 1, shift,
                                     scale)
 
   unwrap_env = env
@@ -239,16 +366,33 @@ def main(_):
 
   hparam_str_dict = dict(
       seed=FLAGS.seed, algo=FLAGS.algo, env_name=FLAGS.env_name)
+  if FLAGS.dataset_type:
+    hparam_str_dict['dataset_type'] = FLAGS.dataset_type
   hparam_str = ','.join(['%s=%s' % (k, str(hparam_str_dict[k])) for k in
                          sorted(hparam_str_dict.keys())])
+  
+  # Create a safe directory name by replacing special characters
+  # Windows doesn't allow = and some other characters in directory names
+  safe_hparam_str = hparam_str.replace('=', '_').replace(',', '_')
+  
+  # Ensure save_dir exists
+  if not os.path.exists(FLAGS.save_dir):
+    os.makedirs(FLAGS.save_dir)
+  
+  # Create TensorBoard log directory if it doesn't exist
+  tb_log_dir = os.path.join(FLAGS.save_dir, 'tb', safe_hparam_str)
+  if not os.path.exists(tb_log_dir):
+    os.makedirs(tb_log_dir)
 
-  summary_writer = tf.summary.create_file_writer(
-      os.path.join(FLAGS.save_dir, 'tb', hparam_str))
+  summary_writer = tf.summary.create_file_writer(tb_log_dir)
 
-  log_dir = os.path.join(FLAGS.save_dir, 'logs')
-  log_filename = os.path.join(log_dir, hparam_str)
-  if not os.path.exists(log_dir):
-    os.makedirs(log_dir)
+  csv_dir = os.path.join(FLAGS.save_dir, 'results', data_env_name,
+                         FLAGS.dataset_type or 'default')
+  os.makedirs(csv_dir, exist_ok=True)
+  csv_filename = os.path.join(csv_dir, 'seed_{}.csv'.format(FLAGS.seed))
+  csv_file = open(csv_filename, 'w', newline='')
+  csv_writer = csv.writer(csv_file)
+  csv_writer.writerow(['timestep', 'avg_return', 'avg_episode_length'])
 
   if 'dac' in FLAGS.algo:
     imitator = gail.RatioGANGP(env.observation_space.shape[0],
@@ -297,7 +441,6 @@ def main(_):
   total_timesteps = 0
   previous_time = time.time()
 
-  eval_returns = []
   with tqdm(total=FLAGS.max_timesteps, desc='') as pbar:
     while total_timesteps < FLAGS.max_timesteps:
       _update_pbar_msg(pbar, total_timesteps)
@@ -305,26 +448,13 @@ def main(_):
       if total_timesteps % FLAGS.eval_interval == 0:
         logging.info('Performing policy eval.')
         average_returns, evaluation_timesteps = evaluate(sac.actor, eval_env)
-        avg_ret = np.mean(average_returns)
-        if total_timesteps == 0:
-          if os.path.isfile("../pillbox/learners/{0}/valuedice_rewards_{1}.npz".format(FLAGS.env_name, FLAGS.seed)):
-            pass
-          else:
-            np.savez("../pillbox/learners/{0}/valuedice_rewards_{1}".format(FLAGS.env_name, FLAGS.seed),
-            means=np.array([avg_ret]))
-        if total_timesteps == FLAGS.max_timesteps - 1:
-          means = np.load("../pillbox/learners/{0}/valuedice_rewards_{1}.npz".format(FLAGS.env_name, FLAGS.seed))["means"]
-          means = np.concatenate([means, [avg_ret]])
-          np.savez("../pillbox/learners/{0}/valuedice_rewards_{1}".format(FLAGS.env_name, FLAGS.seed),
-          means=means)
 
-        eval_returns.append(average_returns)
-        np.save(log_filename, np.array(eval_returns))
+        csv_writer.writerow([total_timesteps, average_returns, evaluation_timesteps])
+        csv_file.flush()
 
         with summary_writer.as_default():
           tf.summary.scalar(
               'eval gym/average returns', average_returns, step=total_timesteps)
-        with summary_writer.as_default():
           tf.summary.scalar(
               'eval gym/average episode length',
               evaluation_timesteps,
@@ -335,12 +465,17 @@ def main(_):
       if done:
         if episode_timesteps > 0:
           current_time = time.time()
+          time_diff = current_time - previous_time
+          # Avoid division by zero: use a minimum time difference
+          if time_diff < 0.001:
+            time_diff = 0.001  # Use 1ms as minimum to avoid division by zero
+          
           with summary_writer.as_default():
             tf.summary.scalar(
                 'train gym/returns', episode_return, step=total_timesteps)
             tf.summary.scalar(
                 'train gym/FPS',
-                episode_timesteps / (current_time - previous_time),
+                episode_timesteps / time_diff,
                 step=total_timesteps)
 
         obs = env.reset()
@@ -414,6 +549,9 @@ def main(_):
                   tau=FLAGS.tau,
                   target_entropy=-env.action_space.shape[0],
                   actor_update_freq=FLAGS.actor_update_freq)
+
+  csv_file.close()
+  logging.info('Results saved to %s', csv_filename)
 
 
 if __name__ == '__main__':
